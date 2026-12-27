@@ -667,6 +667,8 @@ const TOPIC_NAMES = { ...DOMAIN_META.uzunlik.topics, ...DOMAIN_META.ogirlik.topi
 let currentDomain = 'uzunlik';
 let isAdminAuthenticated = false;
 let cloudStudents = [];
+let cloudSyncedOnce = false;
+const inFlightStudentIds = new Set();
 let activeTimers = [];
 
 let state = {
@@ -732,18 +734,56 @@ window.updateCloudStatusUI = function() {
   if (document.getElementById('screen-teacher').classList.contains('active') && isAdminAuthenticated) renderTeacherPanel();
 };
 function getAllStudentsMerged() {
+  if (window._cloudSync?.enabled && cloudSyncedOnce) {
+    const map = new Map();
+    cloudStudents.forEach(cs => { if (cs && cs.id) map.set(cs.id, cs); });
+    state.students.forEach(s => {
+      if (s && s.id && inFlightStudentIds.has(s.id) && !map.has(s.id)) map.set(s.id, s);
+    });
+    return [...map.values()].sort((a, b) => (b.score || 0) - (a.score || 0));
+  }
   const map = new Map();
   state.students.filter(s => s.login).forEach(s => map.set(s.id, s));
   cloudStudents.forEach(cs => { const loc = map.get(cs.id); if (!loc || (cs.updatedAt||0) >= (loc.updatedAt||0) || (cs.score||0) >= (loc.score||0)) map.set(cs.id, cs); });
   return [...map.values()].sort((a, b) => (b.score || 0) - (a.score || 0));
 }
 window.onCloudStudentsUpdate = function(list) {
+  cloudSyncedOnce = true;
   cloudStudents = Array.isArray(list) ? list : [];
-  cloudStudents.forEach(cs => {
-    const i = state.students.findIndex(s => s.id === cs.id || (s.login && s.login === cs.login));
-    if (i === -1) state.students.push(cs);
-    else if ((cs.updatedAt || 0) >= (state.students[i].updatedAt || 0) || (cs.score || 0) > (state.students[i].score || 0)) state.students[i] = { ...state.students[i], ...cs };
+
+  const prevActive = state.students.find(s => s.id === state.activeStudentId);
+  const wasLoggedIn = Boolean(prevActive && prevActive.login);
+
+  // Onlayn baza — asosiy manba: Admin o‘chirgan akkauntlar telefon xotirasidan ham o‘chiriladi
+  const nextStudents = [...cloudStudents];
+  state.students.forEach(s => {
+    if (s && s.id && inFlightStudentIds.has(s.id) && !nextStudents.some(x => x.id === s.id)) {
+      nextStudents.push(s);
+    }
   });
+  state.students = nextStudents;
+
+  if (wasLoggedIn && !inFlightStudentIds.has(prevActive.id)) {
+    const stillExists = state.students.find(s => s.id === prevActive.id || (prevActive.login && s.login === prevActive.login));
+    if (stillExists) {
+      state.activeStudentId = stillExists.id;
+    } else {
+      // Akkaunt Admin tomonidan o‘chirilgan — telefondagi sessiyani darhol yopish
+      state.activeStudentId = null;
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+      updateTopUI();
+      renderLiveRankingUI();
+      if (!isAdminAuthenticated) {
+        stopTimers();
+        navigate('home');
+        openLoginModal(true);
+        showToast('⚠️ Akkauntingiz Admin tomonidan o‘chirildi. Qayta ro‘yxatdan o‘ting!');
+      }
+      return;
+    }
+  }
+
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
   updateTopUI();
   renderLiveRankingUI();
   if (document.getElementById('screen-teacher').classList.contains('active') && isAdminAuthenticated) renderTeacherPanel();
@@ -837,6 +877,7 @@ async function handleStudentRegister() {
   }
   err.style.display = 'none';
   const st = createEmptyStudent(`${f} ${l}`, kl, lg, pw);
+  inFlightStudentIds.add(st.id);
   state.students = state.students.filter(s => s.login);
   state.students.push(st); state.activeStudentId = st.id; isAdminAuthenticated = false;
   let savedOnline = false;
@@ -846,6 +887,7 @@ async function handleStudentRegister() {
   } else {
     saveState(true);
   }
+  setTimeout(() => inFlightStudentIds.delete(st.id), 3000);
   if (btn) { btn.disabled = false; btn.textContent = '🚀 Ro‘yxatdan o‘tish va boshlash'; }
   closeModal('loginModal');
   const onlineTxt = savedOnline ? ' (Internetda saqlandi ✅)' : (window._cloudStatus?.state==='offline' ? ' (⚠️ Oflayn rejim)' : ' (Ulanish kutilmoqda...)');
